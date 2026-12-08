@@ -22,13 +22,19 @@ struct GigaamWeights;
 // recomputing from htk_hz_to_mel / Hann: torchaudio uses Float32 throughout, so
 // an fp64 C++ recomputation drifts at high-freq bin boundaries.
 struct GigaamMelFrontend {
-    int                n_freq;  // n_fft/2 + 1
-    int                n_mels;
-    int                n_fft;
-    int                win_length;
-    int                hop_length;
-    std::vector<float> hann;    // [win_length] periodic
-    std::vector<float> mel_fb;  // [n_mels, n_freq] row-major HTK
+    struct FftStage {
+        std::vector<float>  twiddles;  // interleaved cosine/sine, radix-2 combine
+        std::vector<double> dft;       // interleaved cosine/sine, small odd leaf
+    };
+
+    int                   n_freq;  // n_fft/2 + 1
+    int                   n_mels;
+    int                   n_fft;
+    int                   win_length;
+    int                   hop_length;
+    std::vector<float>    hann;    // [win_length] periodic
+    std::vector<float>    mel_fb;  // [n_mels, n_freq] row-major HTK
+    std::vector<FftStage> fft_stages;
 
     void init(const GigaamHParams & hp, const GigaamWeights & w);
 
@@ -38,12 +44,15 @@ struct GigaamMelFrontend {
 
     // Compute log-mel. Output is row-major [n_mels, n_frames].
     // n_threads controls frame FFT parallelism; <= 0 uses the affinity-aware
-    // project default.
+    // project default. four_frames keeps the scalar transform's arithmetic
+    // but vectorizes across frames on Apple arm64. The single-input v4 path
+    // opts in only for an explicit single worker (the measured wall-time win).
     transcribe_status compute(const float *        pcm,
                               size_t               n_samples,
                               std::vector<float> & out_mel,
                               int &                out_n_frames,
-                              int                  n_threads = 0) const;
+                              int                  n_threads   = 0,
+                              bool                 four_frames = false) const;
 };
 
 }  // namespace transcribe::gigaam

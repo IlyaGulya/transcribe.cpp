@@ -28,7 +28,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
+
+#if defined(__APPLE__) && defined(__aarch64__)
+#    include <arm_neon.h>
+#endif
 
 namespace transcribe::gigaam {
 
@@ -69,6 +74,62 @@ void readback_f32(const ggml_tensor * t, std::vector<float> & out) {
 
 inline float sigmoidf(float x) {
     return 1.0f / (1.0f + std::exp(-x));
+}
+
+// Preserve the scalar loop's first-maximum tie rule (and its first-element NaN rule).
+// Detect a strict blank win without computing maximum indices for the entire vocabulary.
+template <bool AddBias> static int joint_row_argmax(const float * row, const float * bias, int n) {
+    auto score = [&](int i) {
+        return AddBias ? row[i] + bias[i] : row[i];
+    };
+    const float first = score(0);
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (n == 1025) {
+        if (std::isnan(first)) {
+            return 0;
+        }
+        const int  blank = n - 1;
+        const auto load  = [&](int i) {
+            auto v = vld1q_f32(row + i);
+            if constexpr (AddBias) {
+                v = vaddq_f32(v, vld1q_f32(bias + i));
+            }
+            return v;
+        };
+        float32x4_t a = vdupq_n_f32(first), b = a, c = a, d = a;
+        for (int i = 0; i < blank; i += 16) {
+            a = vmaxq_f32(a, load(i));
+            b = vmaxq_f32(b, load(i + 4));
+            c = vmaxq_f32(c, load(i + 8));
+            d = vmaxq_f32(d, load(i + 12));
+        }
+        // Propagate even signaling NaNs through the reduction. A NaN top cannot
+        // win either test below, so the original ordered scan resolves that row.
+        const float top = vmaxvq_f32(vmaxq_f32(vmaxq_f32(a, b), vmaxq_f32(c, d)));
+        if (score(blank) > top) {
+            return blank;
+        }
+        for (int i = 0; i < blank; i += 4) {
+            if (vmaxvq_u32(vceqq_f32(load(i), vdupq_n_f32(top)))) {
+                for (int j = i; j < i + 4; j++) {
+                    if (score(j) == top) {
+                        return j;
+                    }
+                }
+            }
+        }
+    }
+#endif
+    int   best = 0;
+    float v    = first;
+    for (int i = 1; i < n; i++) {
+        const float s = score(i);
+        if (s > v) {
+            v    = s;
+            best = i;
+        }
+    }
+    return best;
 }
 
 // y = W @ x + b, where W is [out, in] row-major (numpy shape), x is
@@ -122,6 +183,46 @@ transcribe_status build_host_decoder_weights(const GigaamWeights & w,
     readback_f32(w.joint.pred_b, out.joint_pred_b);
     readback_f32(w.joint.out_w, out.joint_out_w);
     readback_f32(w.joint.out_b, out.joint_out_b);
+#if defined(__APPLE__) && TRANSCRIBE_HAS_BLAS
+    // Store the repeated small-span GEMM's right operand in its consumption
+    // order; pad the class stride (1025 on v4) to a 64-byte boundary.
+    const int n = hp.joint_n_classes;
+    if (n <= 0 || n > std::numeric_limits<int>::max() - 15 || hp.joint_hidden <= 0 ||
+        out.joint_out_w.size() != static_cast<size_t>(hp.joint_hidden) * n) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    const int          stride = (n + 15) / 16 * 16;
+    std::vector<float> transposed(static_cast<size_t>(hp.joint_hidden) * stride);
+    for (int i = 0; i < n; ++i) {
+        for (int k = 0; k < hp.joint_hidden; ++k) {
+            transposed[static_cast<size_t>(k) * stride + i] =
+                out.joint_out_w[static_cast<size_t>(i) * hp.joint_hidden + k];
+        }
+    }
+    out.joint_out_w.swap(transposed);
+    out.joint_out_stride = stride;
+#    if defined(__aarch64__)
+    if (hp.encoder_kind == EncoderKind::Zapformer && hp.pred_hidden == 320 && hp.pred_n_layers == 1 && n == 1025 &&
+        hp.pred_vocab == n) {
+        const int H = hp.pred_hidden;
+        const int G = 4 * H;
+        if (out.pred_embed.size() != static_cast<size_t>(n) * H ||
+            out.lstm_Wx[0].size() != static_cast<size_t>(G) * H || out.lstm_b[0].size() != static_cast<size_t>(G)) {
+            return TRANSCRIBE_ERR_GGUF;
+        }
+        out.token_input_gates.resize(static_cast<size_t>(n) * G);
+        std::vector<float> zero(H, 0.0f);
+        for (int token = 0; token < n; ++token) {
+            const float * x = token == n - 1 ? zero.data() : out.pred_embed.data() + static_cast<size_t>(token) * H;
+            // Same SGEMV, shape and beta=1 bias as a miss in the per-call cache.
+            matvec_add(out.lstm_Wx[0].data(), out.lstm_b[0].data(), x, G, H,
+                       out.token_input_gates.data() + static_cast<size_t>(token) * G);
+        }
+        std::vector<float>().swap(out.pred_embed);
+        std::vector<float>().swap(out.lstm_Wx[0]);
+    }
+#    endif
+#endif
     return TRANSCRIBE_OK;
 }
 
@@ -134,22 +235,34 @@ transcribe_status build_host_decoder_weights(const GigaamWeights & w,
 //   Wh:     [4*pred_hidden, pred_hidden]
 //   b:      [4*pred_hidden] (already collapsed bias_ih + bias_hh)
 // Gate order is PyTorch (i, f, g, o), each block size `pred_hidden`.
-static void lstm_step(const float * x,
-                      const float * h_prev,
-                      const float * c_prev,
-                      const float * Wx,
-                      const float * Wh,
-                      const float * b,
-                      int           H,
-                      float *       h_out,
-                      float *       c_out,
-                      float *       scratch_gates) {
+static void lstm_step(const float *        x,
+                      const float *        h_prev,
+                      const float *        c_prev,
+                      const float *        Wx,
+                      const float *        Wh,
+                      const float *        b,
+                      int                  H,
+                      float *              h_out,
+                      float *              c_out,
+                      float *              scratch_gates,
+                      std::vector<float> * input_gates,
+                      const float *        precomputed) {
     // scratch_gates: [4*H]. Compute Wx @ x + Wh @ h_prev + b in place.
 #if TRANSCRIBE_HAS_BLAS
-    std::memcpy(scratch_gates, b, static_cast<size_t>(4 * H) * sizeof(float));
-    cblas_sgemv(CblasRowMajor, CblasNoTrans, 4 * H, H, 1.0f, Wx, H, x, 1, 1.0f, scratch_gates, 1);
+    if (precomputed) {
+        std::memcpy(scratch_gates, precomputed, static_cast<size_t>(4 * H) * sizeof(float));
+    } else if (input_gates && !input_gates->empty()) {
+        std::memcpy(scratch_gates, input_gates->data(), static_cast<size_t>(4 * H) * sizeof(float));
+    } else {
+        matvec_add(Wx, b, x, 4 * H, H, scratch_gates);
+        if (input_gates) {
+            input_gates->assign(scratch_gates, scratch_gates + 4 * H);
+        }
+    }
     cblas_sgemv(CblasRowMajor, CblasNoTrans, 4 * H, H, 1.0f, Wh, H, h_prev, 1, 1.0f, scratch_gates, 1);
 #else
+    (void) precomputed;
+    (void) input_gates;
     for (int i = 0; i < 4 * H; ++i) {
         float         acc    = b[i];
         const float * wx_row = Wx + static_cast<size_t>(i) * H;
@@ -185,59 +298,48 @@ static void lstm_step(const float * x,
 //
 // Returns the argmax token id.
 static int joint_argmax(const HostDecoderWeights & h,
-                        const float *              enc_proj,  // [joint_h]
-                        const float *              g_t,       // [pred_hidden]
-                        int                        pred_d,
+                        const float *              enc_proj,   // [joint_h]
+                        const float *              pred_proj,  // [joint_h]
                         int                        joint_h,
                         int                        n_classes,
                         std::vector<float> &       scratch_join,  // size joint_h
                         std::vector<float> &       scratch_logits) {
-    scratch_join.assign(joint_h, 0.0f);
-    scratch_logits.assign(n_classes, 0.0f);
+    scratch_join.resize(joint_h);
+    scratch_logits.resize(n_classes);
 
-    // pred_proj into scratch_join, then fuse `+ enc_proj` and ReLU.
-    matvec_add(h.joint_pred_w.data(), h.joint_pred_b.data(), g_t, joint_h, pred_d, scratch_join.data());
     for (int i = 0; i < joint_h; ++i) {
-        float v         = scratch_join[i] + enc_proj[i];
+        float v         = pred_proj[i] + enc_proj[i];
         scratch_join[i] = v > 0.0f ? v : 0.0f;
     }
     // logits = out_w @ relu + out_b. The reference applies log_softmax
     // but argmax is invariant under it, so we skip.
+#if defined(__APPLE__) && TRANSCRIBE_HAS_BLAS
+    std::copy(h.joint_out_b.begin(), h.joint_out_b.end(), scratch_logits.begin());
+    cblas_sgemv(CblasRowMajor, CblasTrans, joint_h, n_classes, 1.0f, h.joint_out_w.data(), h.joint_out_stride,
+                scratch_join.data(), 1, 1.0f, scratch_logits.data(), 1);
+#else
     matvec_add(h.joint_out_w.data(), h.joint_out_b.data(), scratch_join.data(), n_classes, joint_h,
                scratch_logits.data());
+#endif
 
-    int   best_idx = 0;
-    float best_val = scratch_logits[0];
-    for (int i = 1; i < n_classes; ++i) {
-        if (scratch_logits[i] > best_val) {
-            best_val = scratch_logits[i];
-            best_idx = i;
-        }
-    }
-    return best_idx;
+    return joint_row_argmax<false>(scratch_logits.data(), nullptr, n_classes);
 }
 
 // Score consecutive encoder frames while the predictor state is fixed.
 // A blank does not update that state, so the scores stay valid through the
-// first non-blank token. One matrix-vector operation projects the predictor,
-// and one matrix operation projects all joint rows.
-static void joint_argmax_span(const HostDecoderWeights & h,
-                              const float *              enc_proj,
-                              const float *              g_t,
-                              int                        n_frames,
-                              int                        pred_d,
-                              int                        joint_h,
-                              int                        n_classes,
-                              std::vector<float> &       pred_proj,
-                              std::vector<float> &       join,
-                              std::vector<float> &       logits,
-                              std::vector<int> &         out_tokens) {
-    pred_proj.assign(joint_h, 0.0f);
+// first non-blank token. The caller retains the predictor projection. The
+// logits are still computed by the original full-span matrix operation.
+static int joint_argmax_span(const HostDecoderWeights & h,
+                             const float *              enc_proj,
+                             const float *              pred_proj,
+                             int                        n_frames,
+                             int                        joint_h,
+                             int                        n_classes,
+                             std::vector<float> &       join,
+                             std::vector<float> &       logits,
+                             int &                      token) {
     join.resize(static_cast<size_t>(n_frames) * joint_h);
     logits.resize(static_cast<size_t>(n_frames) * n_classes);
-    out_tokens.resize(n_frames);
-
-    matvec_add(h.joint_pred_w.data(), h.joint_pred_b.data(), g_t, joint_h, pred_d, pred_proj.data());
     for (int t = 0; t < n_frames; ++t) {
         const float * enc_row  = enc_proj + static_cast<size_t>(t) * joint_h;
         float *       join_row = join.data() + static_cast<size_t>(t) * joint_h;
@@ -247,7 +349,10 @@ static void joint_argmax_span(const HostDecoderWeights & h,
         }
     }
 
-#if TRANSCRIBE_HAS_BLAS
+#if defined(__APPLE__) && TRANSCRIBE_HAS_BLAS
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, n_frames, n_classes, joint_h, 1.0f, join.data(), joint_h,
+                h.joint_out_w.data(), h.joint_out_stride, 0.0f, logits.data(), n_classes);
+#elif TRANSCRIBE_HAS_BLAS
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n_frames, n_classes, joint_h, 1.0f, join.data(), joint_h,
                 h.joint_out_w.data(), joint_h, 0.0f, logits.data(), n_classes);
 #else
@@ -259,77 +364,89 @@ static void joint_argmax_span(const HostDecoderWeights & h,
 
     // Add the output bias during argmax instead of writing it to every row.
     for (int t = 0; t < n_frames; ++t) {
-        float * row      = logits.data() + static_cast<size_t>(t) * n_classes;
-        int     best_idx = 0;
-        float   best_val = row[0] + h.joint_out_b[0];
-        for (int i = 1; i < n_classes; ++i) {
-            const float value = row[i] + h.joint_out_b[i];
-            if (value > best_val) {
-                best_val = value;
-                best_idx = i;
-            }
+        const int best_idx =
+            joint_row_argmax<true>(logits.data() + static_cast<size_t>(t) * n_classes, h.joint_out_b.data(), n_classes);
+        if (best_idx != n_classes - 1) {
+            token = best_idx;
+            return t;
         }
-        out_tokens[t] = best_idx;
+    }
+    token = n_classes - 1;
+    return n_frames;
+}
+
+// Frame-major encoder projection. Use this same operation for complete and partial inputs.
+static void project_encoder_rows(const HostDecoderWeights & host,
+                                 const float *              src,
+                                 int                        count,
+                                 int                        enc_d,
+                                 int                        joint_h,
+                                 float *                    dst) {
+#if TRANSCRIBE_HAS_BLAS
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, count, joint_h, enc_d, 1.0f, src, enc_d,
+                host.joint_enc_w.data(), enc_d, 0.0f, dst, joint_h);
+#else
+    for (int t = 0; t < count; ++t) {
+        matvec_add(host.joint_enc_w.data(), nullptr, src + static_cast<size_t>(t) * enc_d, joint_h, enc_d,
+                   dst + static_cast<size_t>(t) * joint_h);
+    }
+#endif
+    for (int t = 0; t < count; ++t) {
+        for (int j = 0; j < joint_h; ++j) {
+            dst[static_cast<size_t>(t) * joint_h + j] += host.joint_enc_b[j];
+        }
     }
 }
 
-// Run RNN-T greedy decode against the encoder output. `encoded` is a
-// host-side buffer laid out [T_enc * d_model] in T-major order (each
-// contiguous d_model-sized chunk is one time step's encoder vector) —
-// matches the rnnt.encoded reference dump.
-//
-// Returns the emitted token sequence (excluding blanks) and the
-// per-token encoder frame indices.
-transcribe_status decode_rnnt_greedy(const HostDecoderWeights & host,
-                                     const GigaamHParams &      hp,
-                                     const float *              encoded,
-                                     int                        T_enc,
-                                     int                        max_symbols_per_step,
-                                     std::vector<int> &         out_tokens,
-                                     std::vector<int> &         out_frames) {
+template <typename EnsureFrames>
+static transcribe_status decode_projected(const HostDecoderWeights & host,
+                                          const GigaamHParams &      hp,
+                                          const std::vector<float> & enc_proj_all,
+                                          int                        T_enc,
+                                          int                        max_symbols_per_step,
+                                          std::vector<int> &         out_tokens,
+                                          std::vector<int> &         out_frames,
+                                          EnsureFrames               ensure_frames) {
     out_tokens.clear();
     out_frames.clear();
 
     const int H        = hp.pred_hidden;
-    const int enc_d    = hp.enc_d_model;
     const int joint_h  = hp.joint_hidden;
     const int n_class  = hp.joint_n_classes;
     const int blank_id = n_class - 1;
-
-    // Precompute encoder projection for every frame in one BLAS sgemm
-    // (or a fallback loop). The joint's enc_w @ f_t + enc_b is independent
-    // of decode state, so hoisting it out of the inner loop eliminates
-    // O(iters) redundant matvecs and gives BLAS a single large matrix.
-    std::vector<float> enc_proj_all(static_cast<size_t>(T_enc) * static_cast<size_t>(joint_h));
-#if TRANSCRIBE_HAS_BLAS
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, T_enc, joint_h, enc_d, 1.0f, encoded, enc_d,
-                host.joint_enc_w.data(), enc_d, 0.0f, enc_proj_all.data(), joint_h);
-#else
-    for (int t = 0; t < T_enc; ++t) {
-        const float * frame = encoded + static_cast<size_t>(t) * enc_d;
-        float *       proj  = enc_proj_all.data() + static_cast<size_t>(t) * joint_h;
-        matvec_add(host.joint_enc_w.data(), nullptr, frame, joint_h, enc_d, proj);
-    }
-#endif
-    for (int t = 0; t < T_enc; ++t) {
-        float * proj = enc_proj_all.data() + static_cast<size_t>(t) * joint_h;
-        for (int j = 0; j < joint_h; ++j) {
-            proj[j] += host.joint_enc_b[j];
-        }
-    }
 
     std::vector<float> h_cur(H, 0.0f);
     std::vector<float> c_cur(H, 0.0f);
     std::vector<float> h_next(H, 0.0f);
     std::vector<float> c_next(H, 0.0f);
     std::vector<float> gates(4 * H, 0.0f);
-    std::vector<float> pred_in(H, 0.0f);  // embed lookup output
+    std::vector<float> pred_in(host.token_input_gates.empty() ? H : 0, 0.0f);
     std::vector<float> jh(joint_h, 0.0f);
     std::vector<float> logits(n_class, 0.0f);
-    std::vector<float> span_pred_proj;
+    std::vector<float> pred_proj(joint_h);
     std::vector<float> span_join;
     std::vector<float> span_logits;
-    std::vector<int>   span_tokens;
+
+    // The input projection depends only on the token; the recurrent projection still
+    // depends on the entire prefix. Keep the actual BLAS result, including the bias.
+    std::vector<std::vector<float>> input_gates;
+#if TRANSCRIBE_HAS_BLAS
+    if (host.token_input_gates.empty() && hp.encoder_kind == EncoderKind::Zapformer && H == 320 && n_class == 1025) {
+        input_gates.resize(n_class);
+    }
+#endif
+    auto predict = [&](int token) {
+        const float * precomputed = nullptr;
+        if (!host.token_input_gates.empty()) {
+            precomputed = host.token_input_gates.data() + static_cast<size_t>(token < 0 ? blank_id : token) * (4 * H);
+        } else if (token >= 0) {
+            std::memcpy(pred_in.data(), host.pred_embed.data() + static_cast<size_t>(token) * H, H * sizeof(float));
+        }
+        lstm_step(pred_in.data(), h_cur.data(), c_cur.data(), host.lstm_Wx[0].data(), host.lstm_Wh[0].data(),
+                  host.lstm_b[0].data(), H, h_next.data(), c_next.data(), gates.data(),
+                  token >= 0 && !input_gates.empty() ? &input_gates[token] : nullptr, precomputed);
+        matvec_add(host.joint_pred_w.data(), host.joint_pred_b.data(), h_next.data(), joint_h, H, pred_proj.data());
+    };
 
     bool fresh = true;  // first step uses zero input + zero state (reference predict(None, None))
 
@@ -351,25 +468,17 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & host,
     int           t             = 0;
     while (t < T_enc) {
         if (predictor_dirty) {
-            if (fresh) {
-                std::fill(pred_in.begin(), pred_in.end(), 0.0f);
-            } else {
-                const int prev = out_tokens.back();
-                std::memcpy(pred_in.data(), host.pred_embed.data() + static_cast<size_t>(prev) * H, H * sizeof(float));
-            }
-            lstm_step(pred_in.data(), h_cur.data(), c_cur.data(), host.lstm_Wx[0].data(), host.lstm_Wh[0].data(),
-                      host.lstm_b[0].data(), H, h_next.data(), c_next.data(), gates.data());
+            predict(fresh ? -1 : out_tokens.back());
             predictor_dirty = false;
         }
 
         const int span = std::min(lookahead, T_enc - t);
-        joint_argmax_span(host, enc_proj_all.data() + static_cast<size_t>(t) * joint_h, h_next.data(), span, H, joint_h,
-                          n_class, span_pred_proj, span_join, span_logits, span_tokens);
-
-        int offset = 0;
-        while (offset < span && span_tokens[offset] == blank_id) {
-            ++offset;
+        if (auto st = ensure_frames(t + span); st != TRANSCRIBE_OK) {
+            return st;
         }
+        int       tok    = blank_id;
+        const int offset = joint_argmax_span(host, enc_proj_all.data() + static_cast<size_t>(t) * joint_h,
+                                             pred_proj.data(), span, joint_h, n_class, span_join, span_logits, tok);
         if (offset == span) {
             t += span;
             lookahead = std::min(2 * lookahead, lookahead_max);
@@ -379,7 +488,6 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & host,
 
         // Commit the first token and candidate predictor state at its frame.
         t += offset;
-        int tok = span_tokens[offset];
         out_tokens.push_back(tok);
         out_frames.push_back(t);
         h_cur           = h_next;
@@ -391,13 +499,10 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & host,
         // on this frame until blank or max_symbols_per_step advances time.
         int sym_count = 1;
         while (max_symbols_per_step <= 0 || sym_count < max_symbols_per_step) {
-            const int prev = out_tokens.back();
-            std::memcpy(pred_in.data(), host.pred_embed.data() + static_cast<size_t>(prev) * H, H * sizeof(float));
-            lstm_step(pred_in.data(), h_cur.data(), c_cur.data(), host.lstm_Wx[0].data(), host.lstm_Wh[0].data(),
-                      host.lstm_b[0].data(), H, h_next.data(), c_next.data(), gates.data());
+            predict(out_tokens.back());
             predictor_dirty     = false;
             const float * enc_p = enc_proj_all.data() + static_cast<size_t>(t) * joint_h;
-            tok                 = joint_argmax(host, enc_p, h_next.data(), H, joint_h, n_class, jh, logits);
+            tok                 = joint_argmax(host, enc_p, pred_proj.data(), joint_h, n_class, jh, logits);
             if (tok == blank_id) {
                 // A blank advances time without committing the candidate
                 // predictor state. The next frame can reuse h_next.
@@ -415,6 +520,60 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & host,
     }
 
     return TRANSCRIBE_OK;
+}
+
+transcribe_status decode_rnnt_greedy(const HostDecoderWeights & h,
+                                     const GigaamHParams &      hp,
+                                     const float *              enc,
+                                     int                        t,
+                                     int                        cap,
+                                     std::vector<int> &         tokens,
+                                     std::vector<int> &         frames) {
+    std::vector<float> full(static_cast<size_t>(t) * hp.joint_hidden);
+    project_encoder_rows(h, enc, t, hp.enc_d_model, hp.joint_hidden, full.data());
+    return decode_projected(h, hp, full, t, cap, tokens, frames, [](int) { return TRANSCRIBE_OK; });
+}
+
+transcribe_status decode_rnnt_fed(const HostDecoderWeights & h,
+                                  const GigaamHParams &      hp,
+                                  const float *              enc,
+                                  int                        t,
+                                  int                        cap,
+                                  std::vector<int> &         tokens,
+                                  std::vector<int> &         frames,
+                                  RnntFrameFeed &            feed) {
+    feed.redecoded       = false;
+    const int          d = hp.enc_d_model, j = hp.joint_hidden;
+    std::vector<float> partial(static_cast<size_t>(t) * j);
+    int                ready  = 0;
+    auto               ensure = [&](int need) {
+        if (need <= ready) {
+            return TRANSCRIBE_OK;
+        }
+        const int end = feed.available(feed.context, need);
+        if (end < 0) {
+            return TRANSCRIBE_ERR_ABORTED;
+        }
+        if (end < need || end > t) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        project_encoder_rows(h, enc + static_cast<size_t>(ready) * d, end - ready, d, j,
+                             partial.data() + static_cast<size_t>(ready) * j);
+        ready = end;
+        return TRANSCRIBE_OK;
+    };
+    if (auto st = decode_projected(h, hp, partial, t, cap, tokens, frames, ensure); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    // SGEMM can round differently for different M. Accept the speculative
+    // sequence only if the classifier received the canonical projection bits.
+    std::vector<float> full(partial.size());
+    project_encoder_rows(h, enc, t, d, j, full.data());
+    if (std::memcmp(full.data(), partial.data(), full.size() * sizeof(float)) == 0) {
+        return TRANSCRIBE_OK;
+    }
+    feed.redecoded = true;
+    return decode_projected(h, hp, full, t, cap, tokens, frames, [](int) { return TRANSCRIBE_OK; });
 }
 
 // CTC greedy decode. The 1×1 Conv1d head is a per-frame linear:

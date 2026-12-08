@@ -7,6 +7,9 @@ patches:
   patches/ggml/0004-cpu-x86-score-os-xsave-check.patch
   patches/ggml/0005-vulkan-keep-physical-devices.patch
   patches/ggml/0006-dev-props-device-uuid.patch
+  patches/ggml/0007-metal-q8-mm-bias-silu.patch
+  patches/ggml/0008-sched-transfer-prepared-workspace.patch
+  patches/ggml/0009-metal-compact-flash-tail.patch
 
 This directory is generated from the upstream ggml tree at the SHA above, minus
 .github/, with the listed downstream patches applied in order. Do not edit it by

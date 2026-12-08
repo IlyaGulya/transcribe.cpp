@@ -122,6 +122,7 @@ kernel void kernel_flash_attn_ext_rows(
     }
 }
 
+constant bool FC_flash_attn_ext_pad_compact [[function_constant(FC_FLASH_ATTN_EXT_PAD + 4)]];
 constant bool FC_flash_attn_ext_pad_has_mask [[function_constant(FC_FLASH_ATTN_EXT_PAD + 0)]];
 
 constant int32_t FC_flash_attn_ext_pad_ncpsg [[function_constant(FC_FLASH_ATTN_EXT_PAD + 25)]];
@@ -138,9 +139,11 @@ kernel void kernel_flash_attn_ext_pad(
         ushort3   ntg[[threads_per_threadgroup]]) {
     const int32_t C = FC_flash_attn_ext_pad_ncpsg;
 
+    const bool compact = FC_flash_attn_ext_pad_compact;
+    const uint heads = compact ? 1 : args.ne_12_2*args.ne_12_3;
     device char * k_pad    = dst;
-    device char * v_pad    = k_pad + args.nb11*C*args.ne_12_2*args.ne_12_3;
-    device char * mask_pad = v_pad + args.nb21*C*args.ne_12_2*args.ne_12_3;
+    device char * v_pad    = k_pad + args.nb11*C*heads;
+    device char * mask_pad = v_pad + args.nb21*C*heads + (compact ? 32*sizeof(float) : 0);
 
     const int32_t icp = args.ne11 % C;
     const int32_t ic0 = args.ne11 - icp;
@@ -153,10 +156,18 @@ kernel void kernel_flash_attn_ext_pad(
         device const char * k_src = k + args.nb11*(ic0 + i1) + args.nb12*i2 + args.nb13*i3;
         device const char * v_src = v + args.nb21*(ic0 + i1) + args.nb22*i2 + args.nb23*i3;
 
-        device char * k_dst = k_pad + args.nb11*i1 + args.nb11*C*i2 + args.nb11*C*args.ne_12_2*i3;
-        device char * v_dst = v_pad + args.nb21*i1 + args.nb21*C*i2 + args.nb21*C*args.ne_12_2*i3;
+        device char * k_dst = k_pad + args.nb11*i1 + (compact ? 32*sizeof(float)*i2 : args.nb11*C*(i2 + args.ne_12_2*i3));
+        device char * v_dst = v_pad + args.nb21*i1 + (compact ? 32*sizeof(float)*i2 : args.nb21*C*(i2 + args.ne_12_2*i3));
 
-        if (i1 >= icp) {
+        if (compact) {
+            // Only the current 32 channels belong to this head. Other heads
+            // fill their part of the same row in their own threadgroup.
+            ((device float *) k_dst)[tiitg] = i1 < icp ? ((device const float *) k_src)[tiitg] : 0.0f;
+            ((device float *) v_dst)[tiitg] = i1 < icp ? ((device const float *) v_src)[tiitg] : 0.0f;
+            if (i1 == C - 1 && i2 == args.ne_12_2 - 1) {
+                ((device float *) v_dst)[32 + tiitg] = 0.0f;
+            }
+        } else if (i1 >= icp) {
             // here it is not important the exact value that will be used as we rely on masking out the scores in the attention
             for (uint64_t i = tiitg; i < args.nb11; i += ntg.x) {
                 k_dst[i] = 0;

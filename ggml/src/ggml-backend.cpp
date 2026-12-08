@@ -2088,9 +2088,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 }
 
-static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
-    bool backend_ids_changed = false;
-    for (int i = 0; i < sched->graph.n_nodes; i++) {
+static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched, bool force_reserve = false) {
+    bool backend_ids_changed = force_reserve;
+    for (int i = 0; !backend_ids_changed && i < sched->graph.n_nodes; i++) {
         if (sched->node_backend_ids[i] != sched->prev_node_backend_ids[i] &&
             sched->bufts[sched->node_backend_ids[i]] != sched->bufts[sched->prev_node_backend_ids[i]]) {
             backend_ids_changed = true;
@@ -2524,6 +2524,27 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     ggml_backend_sched_reset(sched);
 
     return true;
+}
+
+bool ggml_backend_sched_alloc_prepared_graph(ggml_backend_sched_t sched, ggml_backend_sched_t donor) {
+    GGML_ASSERT(sched && !sched->is_alloc && !sched->is_reset && sched->n_copies == 1 && sched->n_splits > 0);
+    bool reserve = donor == nullptr;
+    if (donor) {
+        GGML_ASSERT(donor->is_alloc && donor->n_copies == 1 && donor->n_backends == sched->n_backends);
+        for (int i = 0; i < sched->n_backends; ++i) {
+            GGML_ASSERT(sched->backends[i] == donor->backends[i] && sched->bufts[i] == donor->bufts[i]);
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(sched->galloc, i) == 0);
+        }
+        // The reservation belongs to the donor graph, not the last graph split
+        // on this scheduler. The gallocr checks sizes/layout on allocation.
+        reserve = sched->graph.n_nodes != donor->graph.n_nodes || sched->graph.n_leafs != donor->graph.n_leafs ||
+                  memcmp(sched->node_backend_ids, donor->node_backend_ids, sched->graph.n_nodes * sizeof(int)) != 0 ||
+                  memcmp(sched->leaf_backend_ids, donor->leaf_backend_ids, sched->graph.n_leafs * sizeof(int)) != 0;
+        std::swap(sched->galloc, donor->galloc);
+        donor->is_alloc = false;
+    }
+    sched->is_alloc = ggml_backend_sched_alloc_splits(sched, reserve);
+    return sched->is_alloc;
 }
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {

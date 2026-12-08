@@ -811,6 +811,27 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
+// The Q8 matrix kernel already holds the F32 accumulator. Its output-channel
+// axis is tiled in blocks of 64; require complete channel tiles for the bias load.
+static bool ggml_metal_fusion_check_mm_bias_silu(const ggml_metal_fusion *, const ggml_tensor * const * nodes,
+        const ggml_cgraph *, const int *, int, ggml_metal_fusion_mode mode) {
+    const ggml_tensor * mm   = nodes[0];
+    const ggml_tensor * add  = nodes[1];
+    const ggml_tensor * un   = nodes[2];
+    const ggml_tensor * bias = add->src[1];
+    if (!bias || !ggml_metal_tensor_is_weight(bias) || add->src[0] != mm || un->src[0] != add ||
+            ggml_get_unary_op(un) != GGML_UNARY_OP_SILU || un->type != GGML_TYPE_F32 ||
+            mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->type != GGML_TYPE_F32 ||
+            ggml_prec_get_src(mm, 1) != GGML_PREC_UNDEFINED || mm->ne[0] % 64 != 0 || mm->ne[1] < 32 ||
+            bias->type != GGML_TYPE_F32 || !ggml_is_vector(bias) || bias->ne[0] != mm->ne[0] ||
+            !ggml_is_contiguous(bias) || !ggml_is_contiguous(un)) {
+        return false;
+    }
+    return mode == GGML_METAL_FUSION_STRUCTURAL ||
+        (!ggml_metal_fusion_overlap(un, mm->src[0]) && !ggml_metal_fusion_overlap(un, mm->src[1]) &&
+         !ggml_metal_fusion_overlap(un, bias));
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -910,6 +931,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
+    { GGML_METAL_FUSION_MM_BIAS_SILU, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY }, {}, false, ggml_metal_fusion_check_mm_bias_silu },
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 };
 
@@ -965,6 +987,12 @@ void ggml_metal_fusion_add_alloc_deps(
                 continue;
             }
             if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
+                if (fusion.id == GGML_METAL_FUSION_MM_BIAS_SILU) {
+                    const ggml_tensor * nodes[] = { gf->nodes[i], gf->nodes[i + 1], gf->nodes[i + 2] };
+                    if (!fusion.check(&fusion, nodes, gf, nullptr, i, GGML_METAL_FUSION_STRUCTURAL)) {
+                        continue;
+                    }
+                }
                 best = &fusion;
                 best_raw = (int) fusion.ops_all.size();
             }

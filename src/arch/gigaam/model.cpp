@@ -24,13 +24,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <ios>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -252,7 +255,7 @@ transcribe_status reset_compute_ctx(GigaamSession * gc) {
 
 // Create the scheduler on first use, then allocate `graph` on it and apply
 // the session thread count to the CPU backend.
-transcribe_status alloc_encoder_graph(GigaamSession * gc, GigaamModel * gm, ggml_cgraph * graph) {
+transcribe_status reset_encoder_scheduler(GigaamSession * gc, GigaamModel * gm) {
     if (gc->sched == nullptr) {
         gc->sched = ggml_backend_sched_new(gm->plan.scheduler_list.data(), nullptr,
                                            static_cast<int>(gm->plan.scheduler_list.size()),
@@ -263,6 +266,13 @@ transcribe_status alloc_encoder_graph(GigaamSession * gc, GigaamModel * gm, ggml
         }
     }
     ggml_backend_sched_reset(gc->sched);
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status alloc_encoder_graph(GigaamSession * gc, GigaamModel * gm, ggml_cgraph * graph) {
+    if (auto st = reset_encoder_scheduler(gc, gm); st != TRANSCRIBE_OK) {
+        return st;
+    }
     if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(gc->sched, graph, "gigaam")) {
         transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "gigaam: encoder graph allocation failed — out of memory.");
         return TRANSCRIBE_ERR_OOM;
@@ -314,6 +324,47 @@ WindowPlan plan_windows(int T, int align) {
     return p;
 }
 
+struct MelWindow {
+    int ws, we, m0, len;  // encoder start/end and mel start/length, including context
+    int leader, next;     // window with identical mel input, and next member of its group
+};
+
+// Sample bits to find candidates. Only full byte equality, including the context
+// on both sides, permits sharing a window-local encoder result. An index collision
+// can lose a reuse opportunity, never manufacture one.
+void group_mel_window(std::vector<MelWindow> & windows,
+                      int (&slots)[256],
+                      const float * mel,
+                      int           channels,
+                      int           stride) {
+    const int w    = static_cast<int>(windows.size()) - 1;
+    auto &    s    = windows[w];
+    uint32_t  hash = static_cast<uint32_t>(s.len);
+    for (int j = 0; j < 4; ++j) {
+        const size_t pos = static_cast<size_t>(j * (channels - 1) / 3) * stride + s.m0 + j * (s.len - 1) / 3;
+        uint32_t     bits;
+        std::memcpy(&bits, mel + pos, sizeof(bits));
+        hash = (hash ^ bits) * 16777619u;
+    }
+    int & slot = slots[(hash ^ (hash >> 16)) & 255];
+    bool  same = slot >= 0 && windows[slot].len == s.len && windows[slot].we - windows[slot].ws == s.we - s.ws;
+    for (int m = 0; same && m < channels; ++m) {
+        const float * row = mel + static_cast<size_t>(m) * stride;
+        same = std::memcmp(row + s.m0, row + windows[slot].m0, static_cast<size_t>(s.len) * sizeof(float)) == 0;
+    }
+    if (same) {
+        s.leader           = slot;
+        s.next             = windows[slot].next;
+        windows[slot].next = w;
+        if (transcribe::debug::enabled()) {
+            transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "gigaam: identical window %d = %d, T=%d", w, slot,
+                                s.we - s.ws);
+        }
+    } else {
+        slot = w;
+    }
+}
+
 // Keeps one host core busy while a GPU backend computes the encoder graph.
 // The calling thread otherwise sleeps in the backend's synchronize for the
 // whole encode, macOS clocks its core down (or moves it to an efficiency
@@ -352,31 +403,33 @@ class HostKeepWarm {
     std::thread       thread_;
 };
 
-// Encode one contiguous mel slice (channel-major [n_mels, n_frames]) and
-// copy the pre-transpose encoder output (T-major [T_enc * D]) to `out`.
-// Rebuilds the graph each call; the scheduler is reused, so its allocator
-// grows to the largest slice of the run and no further.
-transcribe_status encode_mel_slice(GigaamSession *      gc,
-                                   GigaamModel *        gm,
-                                   const float *        mel,
-                                   int                  n_frames,
-                                   bool                 dumps,
-                                   std::vector<float> & out,
-                                   int &                T_enc,
-                                   int &                D) {
+// Equal-length batches share the same valid prefix and rotary positions.
+void fill_zapformer_inputs(const EncoderBuild & eb, const GigaamHParams & hp) {
+    if (eb.zap_valid_mask_in != nullptr) {
+        const size_t       n = static_cast<size_t>(eb.zap_valid_mask_in->ne[1]);
+        std::vector<float> valid(n, 0.0f), keys(n, -std::numeric_limits<float>::infinity());
+        std::fill_n(valid.begin(), eb.zap_T_orig, 1.0f);
+        std::fill_n(keys.begin(), eb.zap_T_orig, 0.0f);
+        ggml_backend_tensor_set(eb.zap_valid_mask_in, valid.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(eb.zap_attn_mask_in, keys.data(), 0, n * sizeof(float));
+    }
+    fill_zapformer_rope_tables(eb, hp);
+}
+
+transcribe_status build_slice(GigaamSession * gc, GigaamModel * gm, int n_frames, EncoderBuild & eb) {
     if (auto st = reset_compute_ctx(gc); st != TRANSCRIBE_OK) {
         return st;
     }
 
-    EncoderBuild eb = build_encoder_graph(gc->compute_ctx, gm->weights, gm->hparams, n_frames,
-                                          /*kv_type=*/GGML_TYPE_F32, gm->backend.c_str());
+    eb = build_encoder_graph(gc->compute_ctx, gm->weights, gm->hparams, n_frames,
+                             /*kv_type=*/GGML_TYPE_F32, gm->backend.c_str());
     if (eb.mel_in == nullptr || eb.out == nullptr || eb.graph == nullptr) {
         return TRANSCRIBE_ERR_GGUF;
     }
-    if (auto st = alloc_encoder_graph(gc, gm, eb.graph); st != TRANSCRIBE_OK) {
-        return st;
-    }
+    return TRANSCRIBE_OK;
+}
 
+void fill_slice(const EncoderBuild & eb, GigaamModel * gm, const float * mel, int n_frames, bool dumps) {
     ggml_backend_tensor_set(eb.mel_in, mel, 0, static_cast<size_t>(n_frames) * gm->hparams.fe_num_mels * sizeof(float));
     if (dumps) {
         transcribe::debug::dump_tensor("enc.mel.in", eb.mel_in, "encoder.mel");
@@ -393,24 +446,39 @@ transcribe_status encode_mel_slice(GigaamSession *      gc,
         ggml_backend_tensor_set(eb.dumps.pos_emb, pos.data(), 0, pos.size() * sizeof(int32_t));
     }
 
-    // Zapformer odd-length tail masks (when T_orig was padded to T_pad).
-    if (eb.zap_valid_mask_in != nullptr) {
-        const int64_t      T_pad = eb.zap_valid_mask_in->ne[1];
-        std::vector<float> vm(static_cast<size_t>(T_pad), 0.0f);
-        for (int i = 0; i < eb.zap_T_orig && i < T_pad; ++i) {
-            vm[static_cast<size_t>(i)] = 1.0f;
-        }
-        ggml_backend_tensor_set(eb.zap_valid_mask_in, vm.data(), 0, vm.size() * sizeof(float));
+    fill_zapformer_inputs(eb, gm->hparams);
+}
+
+transcribe_status read_slice(const EncoderBuild & eb, std::vector<float> & out, int & T_enc, int & D) {
+    ggml_tensor * enc_t = eb.dumps.rnnt_encoded;
+    if (!enc_t) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "gigaam: rnnt.encoded missing");
+        return TRANSCRIBE_ERR_GGUF;
     }
-    if (eb.zap_attn_mask_in != nullptr) {
-        const int64_t      T_pad = eb.zap_attn_mask_in->ne[0];
-        std::vector<float> am(static_cast<size_t>(T_pad), -std::numeric_limits<float>::infinity());
-        for (int i = 0; i < eb.zap_T_orig && i < T_pad; ++i) {
-            am[static_cast<size_t>(i)] = 0.0f;
-        }
-        ggml_backend_tensor_set(eb.zap_attn_mask_in, am.data(), 0, am.size() * sizeof(float));
+    T_enc = static_cast<int>(enc_t->ne[1]);
+    D     = static_cast<int>(enc_t->ne[0]);
+    out.resize(static_cast<size_t>(T_enc) * D);
+    ggml_backend_tensor_get(enc_t, out.data(), 0, out.size() * sizeof(float));
+    return TRANSCRIBE_OK;
+}
+
+// Encode one contiguous [n_mels, n_frames] slice, then read the T-major output.
+transcribe_status encode_mel_slice(GigaamSession *      gc,
+                                   GigaamModel *        gm,
+                                   const float *        mel,
+                                   int                  n_frames,
+                                   bool                 dumps,
+                                   std::vector<float> & out,
+                                   int &                T_enc,
+                                   int &                D) {
+    EncoderBuild eb;
+    if (auto st = build_slice(gc, gm, n_frames, eb); st != TRANSCRIBE_OK) {
+        return st;
     }
-    fill_zapformer_rope_tables(eb, gm->hparams);
+    if (auto st = alloc_encoder_graph(gc, gm, eb.graph); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    fill_slice(eb, gm, mel, n_frames, dumps);
 
     const int64_t t_enc_start = ggml_time_us();
     {
@@ -459,19 +527,135 @@ transcribe_status encode_mel_slice(GigaamSession *      gc,
     }
     gc->encoder_out = eb.out;
 
-    // Both heads consume the pre-final-transpose encoder tensor
-    // (ne=[d_model, T_enc, 1]), named `rnnt.encoded` on the graph.
-    ggml_tensor * enc_t = eb.dumps.rnnt_encoded;
-    if (enc_t == nullptr) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "gigaam: rnnt.encoded missing");
-        return TRANSCRIBE_ERR_GGUF;
-    }
-    T_enc = static_cast<int>(enc_t->ne[1]);
-    D     = static_cast<int>(enc_t->ne[0]);
-    out.resize(static_cast<size_t>(T_enc) * D);
-    ggml_backend_tensor_get(enc_t, out.data(), 0, out.size() * sizeof(float));
-    return TRANSCRIBE_OK;
+    return read_slice(eb, out, T_enc, D);
 }
+
+// Prepare only the next leader's CPU graph while Metal executes this one.
+// Separate metadata contexts keep all submitted nodes live. A single tensor
+// workspace moves to the next plan only after synchronization and readback.
+class WindowLookahead {
+  public:
+    WindowLookahead(GigaamSession * gc, GigaamModel * gm) : slots{ gc, &spare }, model(gm) {}
+
+    transcribe_status encode(const std::vector<MelWindow> & slices,
+                             int                            w,
+                             const float *                  mel,
+                             std::vector<float> &           out,
+                             int &                          frames,
+                             int &                          width) {
+        auto * gc = slots[current];
+        auto & eb = graphs[current];
+        if (!have_plan) {
+            if (auto st = prepare(current, slices[w].len); st != TRANSCRIBE_OK) {
+                return st;
+            }
+        }
+        if (!ggml_backend_sched_alloc_prepared_graph(gc->sched, have_plan ? slots[1 - current]->sched : nullptr)) {
+            return TRANSCRIBE_ERR_OOM;
+        }
+        transcribe::configure_sched_n_threads(gc->sched, slots[0]->n_threads);
+        fill_slice(eb, model, mel, slices[w].len, false);
+        int next = w + 1;
+        while (next < static_cast<int>(slices.size()) && slices[next].leader != next) {
+            ++next;
+        }
+        {
+            HostKeepWarm keep_warm(!transcribe::env::flag("TRANSCRIBE_GIGAAM_NO_KEEP_WARM"));
+
+            // Drain even if planning the next graph fails or throws.
+            struct Drain {
+                ggml_backend_sched_t sched;
+
+                ~Drain() { ggml_backend_sched_synchronize(sched); }
+            } drain{ gc->sched };
+
+            if (ggml_backend_sched_graph_compute_async(gc->sched, eb.graph) != GGML_STATUS_SUCCESS) {
+                return TRANSCRIBE_ERR_BACKEND;
+            }
+            if (next < static_cast<int>(slices.size())) {
+                if (auto st = prepare(1 - current, slices[next].len); st != TRANSCRIBE_OK) {
+                    return st;
+                }
+            }
+        }
+        current   = 1 - current;
+        have_plan = true;
+        return read_slice(eb, out, frames, width);
+    }
+  private:
+    transcribe_status prepare(int i, int len) {
+        auto * gc = slots[i];
+        auto & eb = graphs[i];
+        if (auto st = build_slice(gc, model, len, eb); st != TRANSCRIBE_OK) {
+            return st;
+        }
+        if (auto st = reset_encoder_scheduler(gc, model); st != TRANSCRIBE_OK) {
+            return st;
+        }
+        ggml_backend_sched_split_graph(gc->sched, eb.graph);
+        return TRANSCRIBE_OK;
+    }
+
+    GigaamSession   spare;
+    GigaamSession * slots[2];
+    GigaamModel *   model;
+    EncoderBuild    graphs[2];
+    int             current   = 0;
+    bool            have_plan = false;
+};
+
+// One consumer for this utterance. It never touches session state. The producer
+// writes each crop once and publishes only contiguous, immutable frames. Join
+// before its input buffer or the model can be destroyed (including on abort).
+class WindowDecode {
+  public:
+    void start(const GigaamModel & model, const float * data, int total) {
+        try {
+            worker = std::async(std::launch::async, [this, &model, data, total] {
+                RnntFrameFeed feed{ [](void * ctx, int need) { return static_cast<WindowDecode *>(ctx)->wait(need); },
+                                    this };
+                auto status = decode_rnnt_fed(model.host_decoder, model.hparams, data, total, 10, tokens, frames, feed);
+                redecoded   = feed.redecoded;
+                return status;
+            });
+        } catch (const std::system_error &) {
+            // No worker available: decode the stitched tensor synchronously.
+        }
+    }
+
+    bool active() const { return worker.valid(); }
+
+    void publish(int end) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ready = end;
+        }
+        cv.notify_one();
+    }
+
+    transcribe_status finish() { return worker.get(); }
+
+    ~WindowDecode() {
+        if (active()) {
+            publish(-1);
+            worker.wait();
+        }
+    }
+
+    std::vector<int> tokens, frames;
+    bool             redecoded = false;
+  private:
+    int wait(int need) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return ready < 0 || ready >= need; });
+        return ready;
+    }
+
+    std::mutex                     mu;
+    std::condition_variable        cv;
+    int                            ready = 0;
+    std::future<transcribe_status> worker;
+};
 
 // Host-side RNN-T / CTC greedy decode of one utterance's encoder slice,
 // publishing the transcript into the session scratch slot (full_text /
@@ -488,7 +672,8 @@ transcribe_status decode_and_populate(GigaamSession * gc,
                                       const float *   encoded,
                                       int             T_enc,
                                       int             d_enc,
-                                      int             utt_index) {
+                                      int             utt_index,
+                                      WindowDecode *  pipeline = nullptr) {
     const int64_t t_dec_start = ggml_time_us();
 
     // Per-utterance encoder-output dump (single-shot == reference; batched ==
@@ -506,7 +691,17 @@ transcribe_status decode_and_populate(GigaamSession * gc,
     std::vector<int> tokens;
     std::vector<int> frames;
 
-    if (gm->hparams.head_kind == HeadKind::RNNT) {
+    if (pipeline && pipeline->active()) {
+        if (auto st = pipeline->finish(); st != TRANSCRIBE_OK) {
+            return st;
+        }
+        if (transcribe::debug::enabled()) {
+            transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "gigaam: window decoder verified, replay=%d",
+                                int(pipeline->redecoded));
+        }
+        tokens = std::move(pipeline->tokens);
+        frames = std::move(pipeline->frames);
+    } else if (gm->hparams.head_kind == HeadKind::RNNT) {
         if (auto st = decode_rnnt_greedy(gm->host_decoder, gm->hparams, encoded, T_enc,
                                          /*max_symbols=*/10, tokens, frames);
             st != TRANSCRIBE_OK) {
@@ -518,6 +713,8 @@ transcribe_status decode_and_populate(GigaamSession * gc,
             return st;
         }
     }
+    // For pipelined decoding, the overlapped work is already in the windowed
+    // encode interval. Only the exposed decoder tail is charged here.
     gc->t_decode_us = ggml_time_us() - t_dec_start;
 
     std::string text = gm->tok.decode(tokens.data(), static_cast<int>(tokens.size()));
@@ -581,7 +778,10 @@ transcribe_status run(transcribe_session * session, const float * pcm, int n_sam
     }
 #endif
     if (!mel_from_ref) {
-        if (auto st = gm->mel.compute(pcm, static_cast<size_t>(n_samples), gc->mel_buf, mel_n_frames, gc->n_threads);
+        const bool four_frames = gc->n_threads == 1 && gm->hparams.encoder_kind == EncoderKind::Zapformer &&
+                                 gm->hparams.head_kind == HeadKind::RNNT;
+        if (auto st = gm->mel.compute(pcm, static_cast<size_t>(n_samples), gc->mel_buf, mel_n_frames, gc->n_threads,
+                                      four_frames);
             st != TRANSCRIBE_OK) {
             return st;
         }
@@ -632,6 +832,28 @@ transcribe_status run(transcribe_session * session, const float * pcm, int n_sam
     const int64_t      t_enc_start = ggml_time_us();
     std::vector<float> win_out;
     std::vector<float> stitched;
+
+    WindowDecode pipeline;
+#if defined(__APPLE__) && defined(__aarch64__) && TRANSCRIBE_HAS_BLAS
+    const bool overlap = gm->hparams.encoder_kind == EncoderKind::Zapformer &&
+                         gm->hparams.head_kind == HeadKind::RNNT &&
+                         gm->plan.primary_kind == transcribe::BackendKind::Metal;
+#else
+    constexpr bool overlap = false;
+#endif
+    int frontier = 0;
+
+    std::unique_ptr<WindowLookahead> ahead;
+    if (overlap && wp.n_windows() >= 3) {
+        ahead = std::make_unique<WindowLookahead>(gc, gm);
+    }
+
+    std::vector<MelWindow> slices;
+    slices.reserve(wp.n_windows());
+    int slots[256];
+    std::fill_n(slots, 256, -1);
+    const bool reuse = gm->hparams.encoder_kind == EncoderKind::Zapformer &&
+                       gm->plan.primary_kind == transcribe::BackendKind::Metal && wp.n_windows() >= 3;
     for (int w = 0; w < wp.n_windows(); ++w) {
         if (gc->poll_abort()) {
             return TRANSCRIBE_ERR_ABORTED;
@@ -650,6 +872,22 @@ transcribe_status run(transcribe_session * session, const float * pcm, int n_sam
         const int m0    = 4 * ws;
         const int m_len = (we == T_total) ? (mel_n_frames - m0) : 4 * (we - ws);
 
+        slices.push_back({ ws, we, m0, m_len, w, -1 });
+        if (reuse) {
+            group_mel_window(slices, slots, gc->mel_buf.data(), n_mels, mel_n_frames);
+        }
+    }
+
+    for (int w = 0; w < wp.n_windows(); ++w) {
+        if (gc->poll_abort()) {
+            return TRANSCRIBE_ERR_ABORTED;
+        }
+        const auto & s = slices[w];
+        if (s.leader != w) {
+            continue;
+        }
+        const int ws = s.ws, we = s.we, m0 = s.m0, m_len = s.len;
+
         // Channel-major [n_mels, T_mel] -> [n_mels, m_len] slice.
         gc->mel_win.resize(static_cast<size_t>(n_mels) * m_len);
         for (int m = 0; m < n_mels; ++m) {
@@ -659,7 +897,8 @@ transcribe_status run(transcribe_session * session, const float * pcm, int n_sam
         }
 
         int T_win = 0;
-        if (auto st = encode_mel_slice(gc, gm, gc->mel_win.data(), m_len, /*dumps=*/false, win_out, T_win, D);
+        if (auto st = ahead ? ahead->encode(slices, w, gc->mel_win.data(), win_out, T_win, D) :
+                              encode_mel_slice(gc, gm, gc->mel_win.data(), m_len, /*dumps=*/false, win_out, T_win, D);
             st != TRANSCRIBE_OK) {
             return st;
         }
@@ -670,22 +909,37 @@ transcribe_status run(transcribe_session * session, const float * pcm, int n_sam
         }
         if (stitched.empty()) {
             stitched.assign(static_cast<size_t>(T_total) * D, 0.0f);
+            if (overlap && D == gm->hparams.enc_d_model) {
+                pipeline.start(*gm, stitched.data(), T_total);
+            }
         }
-        std::memcpy(stitched.data() + static_cast<size_t>(a) * D, win_out.data() + static_cast<size_t>(a - ws) * D,
-                    static_cast<size_t>(b - a) * D * sizeof(float));
+        // Each member retains its own crop. Scatter directly into the final buffer;
+        // no cache of encoder outputs and no reuse across transcription calls.
+        for (int i = w; i >= 0; i = slices[i].next) {
+            const int a = wp.bounds[i], b = wp.bounds[i + 1];
+            std::memcpy(stitched.data() + static_cast<size_t>(a) * D,
+                        win_out.data() + static_cast<size_t>(a - slices[i].ws) * D,
+                        static_cast<size_t>(b - a) * D * sizeof(float));
+        }
+        if (pipeline.active()) {
+            // A representative can fill later crops before intervening crops
+            // are ready. The decoder must see only an unbroken prefix.
+            while (frontier < wp.n_windows() && slices[frontier].leader <= w) {
+                ++frontier;
+            }
+            pipeline.publish(wp.bounds[frontier]);
+        }
     }
     gc->t_encode_us = ggml_time_us() - t_enc_start;
     gc->enc_host    = std::move(stitched);
 
-    return decode_and_populate(gc, gm, gc->enc_host.data(), T_total, D, /*utt_index=*/-1);
+    return decode_and_populate(gc, gm, gc->enc_host.data(), T_total, D, /*utt_index=*/-1, &pipeline);
 }
 
-// Offline batch (transcribe_run_batch): B utterances through ONE Conformer
-// encoder dispatch (batch on the activation's ne[2] axis), then host-decode
-// each utterance's RNN-T / CTC slice. Same-length batches run mask-free
-// (bit-identical to single-shot per utterance); variable-length batches pad
-// to T_max and apply per-utterance masks. Full-read encoder output +
-// host-slice (NOT per-utt offset reads, which are unreliable across backends).
+// Offline batch: one encoder dispatch, then host-decode each utterance's
+// slice. Conformer supports per-item padding masks; packed Zapformer inputs
+// have equal mel length and share the single-utterance tail mask and RoPE.
+// Read back the whole output: per-item offset reads are unreliable on some backends.
 
 // One stride-2 conv with symmetric (k-1)/2 padding (matches encoder.cpp).
 static int batch_pre_encode_t_out(int in) {
@@ -776,7 +1030,8 @@ transcribe_status run_batch_encode(GigaamSession *                         gc,
         fill_pe_mask(eb.pre_encode_mask_s2_in, 2);  // after conv2 relu
     }
 
-    // Rotary positions [0, 1, ..., T_enc-1] (batch-independent).
+    fill_zapformer_inputs(eb, gm->hparams);
+    // Conformer positions [0, 1, ..., T_enc-1] (batch-independent).
     if (eb.dumps.pos_emb != nullptr) {
         std::vector<int32_t> pos(static_cast<size_t>(T_enc));
         for (int i = 0; i < T_enc; ++i) {
@@ -869,10 +1124,25 @@ transcribe_status run_batch(transcribe_session *          session,
     }
     transcribe::debug::init();
 
-    // Zapformer has no packed batch encode, so its batches run the per-utterance loop.
-    // Dispatch before the batch mel pass, which only the packed path uses.
+    // Different valid prefixes need per-item conv, attention and mean masks.
+    // Only pack matching single-window lengths, before computing any mels.
     if (gm->hparams.encoder_kind == EncoderKind::Zapformer) {
-        return run_batch_per_utterance(session, pcm, n_samples, n, params);
+        // The workspace grows with B x T. Bound it independently of the
+        // caller's batch size; larger groups still use bounded single passes.
+        constexpr int max_packed = 8;
+        if (gm->plan.primary_kind != transcribe::BackendKind::Metal || n < 2 || n > max_packed || !pcm[0] ||
+            n_samples[0] <= 0) {
+            return run_batch_per_utterance(session, pcm, n_samples, n, params);
+        }
+        const int frames = gm->mel.n_frames_for(n_samples[0]);
+        if (frames <= 0 || enc_frames_for_mel(frames) > k_window_frames) {
+            return run_batch_per_utterance(session, pcm, n_samples, n, params);
+        }
+        for (int b = 1; b < n; ++b) {
+            if (!pcm[b] || n_samples[b] <= 0 || gm->mel.n_frames_for(n_samples[b]) != frames) {
+                return run_batch_per_utterance(session, pcm, n_samples, n, params);
+            }
+        }
     }
 
     // Compute each utterance's mel in parallel (pure host code, no
