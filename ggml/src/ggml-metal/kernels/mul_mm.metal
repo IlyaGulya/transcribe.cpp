@@ -14,12 +14,13 @@ constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 template<
     typename S0, typename S1,
     typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &),
-    typename T0, typename T1>
+    typename T0, typename T1, bool bias_silu = false>
 kernel void kernel_mul_mm(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * src0,
         device const char * src1,
         device       char * dst,
+        device const float * bias,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -189,6 +190,17 @@ kernel void kernel_mul_mm(
         }
     }
 
+    if (bias_silu) {
+        // Each lane owns two adjacent columns of an 8x8 fragment (as in mul_mv_mma).
+        const ushort lane = tiitg % 32;
+        const int col = r0 + 32*(sgitg & 1) + ((lane/4) & 2)*2 + (lane % 2)*2;
+        FOR_UNROLL (short i = 0; i < 8; ++i) {
+            FOR_UNROLL (short e = 0; e < 2; ++e) {
+                float x = mc[i].thread_elements()[e] + bias[col + 8*(i%4) + e];
+                mc[i].thread_elements()[e] = x / (1 + exp(-x));
+            }
+        }
+    }
     if (!FC_mul_mm_bc_out || (r0 + NR0 <= args.ne0 && r1 + NR1 <= args.ne1)) {
         // if no bounds checks on the output are needed, we can directly write to device memory
         device float * C = (device float *) dst +
@@ -660,6 +672,8 @@ kernel void kernel_mul_mm_id(
 //
 
 typedef decltype(kernel_mul_mm<half, half, float4x4, 1, dequantize_f32, float, float>) mul_mm_t;
+
+template [[host_name("kernel_mul_mm_bias_silu_q8_0_f32")]] kernel mul_mm_t kernel_mul_mm<half, half, block_q8_0, 2, dequantize_q8_0, float, float, true>;
 
 template [[host_name("kernel_mul_mm_f32_f32")]] kernel mul_mm_t kernel_mul_mm<half, half, float4x4, 1, dequantize_f32, float, float>;
 template [[host_name("kernel_mul_mm_f16_f32")]] kernel mul_mm_t kernel_mul_mm<half, half, half4x4,  1, dequantize_f16, half,  float>;

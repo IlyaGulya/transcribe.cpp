@@ -2,6 +2,7 @@ constant bool FC_flash_attn_ext_has_mask  [[function_constant(FC_FLASH_ATTN_EXT 
 constant bool FC_flash_attn_ext_has_sinks [[function_constant(FC_FLASH_ATTN_EXT + 1)]];
 constant bool FC_flash_attn_ext_has_bias  [[function_constant(FC_FLASH_ATTN_EXT + 2)]];
 constant bool FC_flash_attn_ext_has_scap  [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
+constant bool FC_flash_attn_ext_compact_pad [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
 constant bool FC_flash_attn_ext_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
 
 constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
@@ -193,15 +194,17 @@ void kernel_flash_attn_ext_impl(
 
             // the last partial chunk uses the pad buffer as source
             if (FC_flash_attn_ext_has_kvpad && ic + C > args.ne11) {
+                const bool compact = FC_flash_attn_ext_compact_pad;
+                const uint heads = compact ? 1 : args.ne_12_2*args.ne_12_3;
                 k    = pad;
-                v    = k + args.nb11*C*args.ne_12_2*args.ne_12_3;
-                mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
+                v    = k + args.nb11*C*heads;
+                mask = v + args.nb21*C*heads + (compact ? 32*sizeof(float) : 0);
 
                 const short ikv2 = iq2/(args.ne02/args.ne_12_2);
                 const short ikv3 = iq3/(args.ne03/args.ne_12_3);
-
-                k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
-                v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
+                const uint head = ikv2 + ikv3*args.ne_12_2;
+                k += head*(compact ? 32*sizeof(float) : args.nb11*C);
+                v += head*(compact ? 32*sizeof(float) : args.nb21*C);
 
                 if (!FC_flash_attn_ext_has_mask) {
                     threadgroup half * sm = (threadgroup half *) (sm2);

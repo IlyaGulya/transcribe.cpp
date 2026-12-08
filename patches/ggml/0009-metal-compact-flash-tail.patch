@@ -1,0 +1,186 @@
+diff --git a/src/ggml-metal/ggml-metal-ops.h b/src/ggml-metal/ggml-metal-ops.h
+--- a/src/ggml-metal/ggml-metal-ops.h
++++ b/src/ggml-metal/ggml-metal-ops.h
+@@ -40,6 +40,7 @@
+ // return true if we should use the FA vector kernel for this op
+ bool ggml_metal_op_flash_attn_ext_use_vec(const struct ggml_tensor * op);
+ 
++bool ggml_metal_op_flash_attn_ext_compact_pad(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_pad(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_blk(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op);
+diff --git a/src/ggml-metal/ggml-metal-ops.cpp b/src/ggml-metal/ggml-metal-ops.cpp
+--- a/src/ggml-metal/ggml-metal-ops.cpp
++++ b/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3390,6 +3390,24 @@
+     return GGML_PAD(sizeof(ggml_fp16_t)*(size_t) ne10*ne11*ne12*ne13, 16);
+ }
+ 
++// A head-interleaved F32 row already has room for every head. Keep its
++// existing time stride in the partial tile instead of reserving it per head.
++bool ggml_metal_op_flash_attn_ext_compact_pad(const ggml_tensor * op) {
++    const ggml_tensor * q = op->src[0];
++    const ggml_tensor * k = op->src[1];
++    const ggml_tensor * v = op->src[2];
++    const ggml_tensor * mask = op->src[3];
++    constexpr size_t head = 32*sizeof(float);
++    return q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
++           q->ne[0] == 32 && k->ne[0] == 32 && v->ne[0] == 32 && q->ne[1] >= 32 &&
++           q->ne[1] == k->ne[1] && k->ne[1] == v->ne[1] && q->ne[2] == k->ne[2] &&
++           k->ne[2] == v->ne[2] && k->ne[2] > 1 && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
++           k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float) && k->nb[2] == head && v->nb[2] == head &&
++           k->nb[1] >= head*(size_t)k->ne[2] && v->nb[1] == head*(size_t)v->ne[2] &&
++           !op->src[4] && !op->src[5] && ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) == 0 &&
++           (!mask || (mask->ne[2] == 1 && mask->ne[3] == 1));
++}
++
+ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
+     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+ 
+@@ -3406,6 +3424,11 @@
+ 
+     const bool has_mask = op->src[3] != nullptr;
+     const bool use_kv_f16 = ggml_metal_op_flash_attn_ext_use_kv_f16(op);
++
++    if (ggml_metal_op_flash_attn_ext_compact_pad(op)) {
++        // The final V fragment may load 64 channels for a 32-channel result.
++        return OP_FLASH_ATTN_EXT_NCPSG*(nb11 + nb21 + (has_mask ? sizeof(ggml_fp16_t)*ne31 : 0)) + 32*sizeof(float);
++    }
+ 
+     // when the KV is dequantized to F16, the pad kernel copies the tail chunk from the F16 scratch buffer
+     // note: when V is a view of K, the dequantized V is read from the dequantized K with K's row stride
+diff --git a/src/ggml-metal/ggml-metal-device.cpp b/src/ggml-metal/ggml-metal-device.cpp
+--- a/src/ggml-metal/ggml-metal-device.cpp
++++ b/src/ggml-metal/ggml-metal-device.cpp
+@@ -1,6 +1,7 @@
+ #include "ggml-metal-device.h"
+ #include "ggml-metal-common.h"
+ 
++#include "ggml-metal-ops.h"
+ #include "ggml-metal-impl.h"
+ #include "ggml-metal-tuning.h"
+ 
+@@ -1839,10 +1840,16 @@
+             has_mask,
+             ncpsg);
+ 
+-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+-    if (!res.pipeline) {
+-        ggml_metal_cv_t cv = ggml_metal_cv_init();
+-
++    const bool compact_pad = ggml_metal_op_flash_attn_ext_compact_pad(op);
++    if (compact_pad) {
++        strncat(name, "_compact", sizeof(name) - strlen(name) - 1);
++    }
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++
++        ggml_metal_cv_set_bool(cv, compact_pad, FC_FLASH_ATTN_EXT_PAD + 4);
+         ggml_metal_cv_set_bool(cv, has_mask,  FC_FLASH_ATTN_EXT_PAD + 0);
+         //ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT_PAD + 1);
+         //ggml_metal_cv_set_bool(cv, has_bias,  FC_FLASH_ATTN_EXT_PAD + 2);
+@@ -2003,10 +2010,16 @@
+             ns20,
+             nsg);
+ 
+-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+-    if (!res.pipeline) {
+-        ggml_metal_cv_t cv = ggml_metal_cv_init();
+-
++    const bool compact_pad = ggml_metal_op_flash_attn_ext_compact_pad(op);
++    if (compact_pad) {
++        strncat(name, "_compact", sizeof(name) - strlen(name) - 1);
++    }
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++
++        ggml_metal_cv_set_bool(cv, compact_pad, FC_FLASH_ATTN_EXT + 5);
+         ggml_metal_cv_set_bool(cv, has_mask,  FC_FLASH_ATTN_EXT + 0);
+         ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT + 1);
+         ggml_metal_cv_set_bool(cv, has_bias,  FC_FLASH_ATTN_EXT + 2);
+diff --git a/src/ggml-metal/kernels/fa_aux.metal b/src/ggml-metal/kernels/fa_aux.metal
+--- a/src/ggml-metal/kernels/fa_aux.metal
++++ b/src/ggml-metal/kernels/fa_aux.metal
+@@ -122,6 +122,7 @@
+     }
+ }
+ 
++constant bool FC_flash_attn_ext_pad_compact [[function_constant(FC_FLASH_ATTN_EXT_PAD + 4)]];
+ constant bool FC_flash_attn_ext_pad_has_mask [[function_constant(FC_FLASH_ATTN_EXT_PAD + 0)]];
+ 
+ constant int32_t FC_flash_attn_ext_pad_ncpsg [[function_constant(FC_FLASH_ATTN_EXT_PAD + 25)]];
+@@ -138,9 +139,11 @@
+         ushort3   ntg[[threads_per_threadgroup]]) {
+     const int32_t C = FC_flash_attn_ext_pad_ncpsg;
+ 
++    const bool compact = FC_flash_attn_ext_pad_compact;
++    const uint heads = compact ? 1 : args.ne_12_2*args.ne_12_3;
+     device char * k_pad    = dst;
+-    device char * v_pad    = k_pad + args.nb11*C*args.ne_12_2*args.ne_12_3;
+-    device char * mask_pad = v_pad + args.nb21*C*args.ne_12_2*args.ne_12_3;
++    device char * v_pad    = k_pad + args.nb11*C*heads;
++    device char * mask_pad = v_pad + args.nb21*C*heads + (compact ? 32*sizeof(float) : 0);
+ 
+     const int32_t icp = args.ne11 % C;
+     const int32_t ic0 = args.ne11 - icp;
+@@ -153,10 +156,18 @@
+         device const char * k_src = k + args.nb11*(ic0 + i1) + args.nb12*i2 + args.nb13*i3;
+         device const char * v_src = v + args.nb21*(ic0 + i1) + args.nb22*i2 + args.nb23*i3;
+ 
+-        device char * k_dst = k_pad + args.nb11*i1 + args.nb11*C*i2 + args.nb11*C*args.ne_12_2*i3;
+-        device char * v_dst = v_pad + args.nb21*i1 + args.nb21*C*i2 + args.nb21*C*args.ne_12_2*i3;
+-
+-        if (i1 >= icp) {
++        device char * k_dst = k_pad + args.nb11*i1 + (compact ? 32*sizeof(float)*i2 : args.nb11*C*(i2 + args.ne_12_2*i3));
++        device char * v_dst = v_pad + args.nb21*i1 + (compact ? 32*sizeof(float)*i2 : args.nb21*C*(i2 + args.ne_12_2*i3));
++
++        if (compact) {
++            // Only the current 32 channels belong to this head. Other heads
++            // fill their part of the same row in their own threadgroup.
++            ((device float *) k_dst)[tiitg] = i1 < icp ? ((device const float *) k_src)[tiitg] : 0.0f;
++            ((device float *) v_dst)[tiitg] = i1 < icp ? ((device const float *) v_src)[tiitg] : 0.0f;
++            if (i1 == C - 1 && i2 == args.ne_12_2 - 1) {
++                ((device float *) v_dst)[32 + tiitg] = 0.0f;
++            }
++        } else if (i1 >= icp) {
+             // here it is not important the exact value that will be used as we rely on masking out the scores in the attention
+             for (uint64_t i = tiitg; i < args.nb11; i += ntg.x) {
+                 k_dst[i] = 0;
+diff --git a/src/ggml-metal/kernels/fa_common.metal b/src/ggml-metal/kernels/fa_common.metal
+--- a/src/ggml-metal/kernels/fa_common.metal
++++ b/src/ggml-metal/kernels/fa_common.metal
+@@ -2,6 +2,7 @@
+ constant bool FC_flash_attn_ext_has_sinks [[function_constant(FC_FLASH_ATTN_EXT + 1)]];
+ constant bool FC_flash_attn_ext_has_bias  [[function_constant(FC_FLASH_ATTN_EXT + 2)]];
+ constant bool FC_flash_attn_ext_has_scap  [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
++constant bool FC_flash_attn_ext_compact_pad [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
+ constant bool FC_flash_attn_ext_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
+ 
+ constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
+@@ -193,15 +194,17 @@
+ 
+             // the last partial chunk uses the pad buffer as source
+             if (FC_flash_attn_ext_has_kvpad && ic + C > args.ne11) {
++                const bool compact = FC_flash_attn_ext_compact_pad;
++                const uint heads = compact ? 1 : args.ne_12_2*args.ne_12_3;
+                 k    = pad;
+-                v    = k + args.nb11*C*args.ne_12_2*args.ne_12_3;
+-                mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
++                v    = k + args.nb11*C*heads;
++                mask = v + args.nb21*C*heads + (compact ? 32*sizeof(float) : 0);
+ 
+                 const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+                 const short ikv3 = iq3/(args.ne03/args.ne_12_3);
+-
+-                k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
+-                v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
++                const uint head = ikv2 + ikv3*args.ne_12_2;
++                k += head*(compact ? 32*sizeof(float) : args.nb11*C);
++                v += head*(compact ? 32*sizeof(float) : args.nb21*C);
+ 
+                 if (!FC_flash_attn_ext_has_mask) {
+                     threadgroup half * sm = (threadgroup half *) (sm2);

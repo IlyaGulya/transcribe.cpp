@@ -2893,7 +2893,8 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         //    default: break;
         //}
 
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op);
+        const int fused = !props_dev->has_tensor ? ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MM_BIAS_SILU) : 1;
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op, fused == 3);
 
         ggml_metal_kargs_mul_mm args = {
             /*.ne00 =*/ ne00,
@@ -2916,7 +2917,10 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ctx->node(idx + fused - 1)), 3);
+        if (fused == 3) {
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(ctx->node(idx + 1)->src[1]), 4);
+        }
 
         const size_t smem = pipeline.smem;
 
@@ -2927,6 +2931,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         const int nsg = pipeline.nsg;
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + nr1 - 1) / nr1), ((ne01 + nr0 - 1) / nr0), ne12 * ne13, 32, nsg, 1);
+        return fused;
     } else {
         return ggml_metal_op_mul_mat_mv(ctx, idx);
     }
@@ -3385,6 +3390,24 @@ static size_t ggml_metal_op_flash_attn_ext_kv_f16_k_size(const ggml_tensor * op)
     return GGML_PAD(sizeof(ggml_fp16_t)*(size_t) ne10*ne11*ne12*ne13, 16);
 }
 
+// A head-interleaved F32 row already has room for every head. Keep its
+// existing time stride in the partial tile instead of reserving it per head.
+bool ggml_metal_op_flash_attn_ext_compact_pad(const ggml_tensor * op) {
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    const ggml_tensor * mask = op->src[3];
+    constexpr size_t head = 32*sizeof(float);
+    return q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
+           q->ne[0] == 32 && k->ne[0] == 32 && v->ne[0] == 32 && q->ne[1] >= 32 &&
+           q->ne[1] == k->ne[1] && k->ne[1] == v->ne[1] && q->ne[2] == k->ne[2] &&
+           k->ne[2] == v->ne[2] && k->ne[2] > 1 && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
+           k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float) && k->nb[2] == head && v->nb[2] == head &&
+           k->nb[1] >= head*(size_t)k->ne[2] && v->nb[1] == head*(size_t)v->ne[2] &&
+           !op->src[4] && !op->src[5] && ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) == 0 &&
+           (!mask || (mask->ne[2] == 1 && mask->ne[3] == 1));
+}
+
 size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -3401,6 +3424,11 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
 
     const bool has_mask = op->src[3] != nullptr;
     const bool use_kv_f16 = ggml_metal_op_flash_attn_ext_use_kv_f16(op);
+
+    if (ggml_metal_op_flash_attn_ext_compact_pad(op)) {
+        // The final V fragment may load 64 channels for a 32-channel result.
+        return OP_FLASH_ATTN_EXT_NCPSG*(nb11 + nb21 + (has_mask ? sizeof(ggml_fp16_t)*ne31 : 0)) + 32*sizeof(float);
+    }
 
     // when the KV is dequantized to F16, the pad kernel copies the tail chunk from the F16 scratch buffer
     // note: when V is a view of K, the dequantized V is read from the dequantized K with K's row stride

@@ -25,11 +25,15 @@ struct HostDecoderWeights {
     std::vector<std::vector<float>> lstm_Wx;     // per layer
     std::vector<std::vector<float>> lstm_Wh;
     std::vector<std::vector<float>> lstm_b;
+    // Optional immutable Wx @ embedding + bias rows. The last row is for
+    // predict(None)'s all-zero input, not the blank token's embedding.
+    std::vector<float>              token_input_gates;
     std::vector<float>              joint_enc_w;
     std::vector<float>              joint_enc_b;
     std::vector<float>              joint_pred_w;
     std::vector<float>              joint_pred_b;
     std::vector<float>              joint_out_w;
+    int                             joint_out_stride = 0;  // nonzero: transposed host projection, padded class axis
     std::vector<float>              joint_out_b;
     // CTC fields.
     std::vector<float>              ctc_w;  // [n_classes, d_model]
@@ -53,6 +57,23 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & host,
                                      int                        max_symbols_per_step,
                                      std::vector<int> &         out_tokens,
                                      std::vector<int> &         out_frames);
+
+// Internal producer/consumer path. `available` waits for at least the requested
+// exclusive frame end and returns a contiguous ready prefix, or -1 on cancellation.
+struct RnntFrameFeed {
+    int (*available)(void *, int);
+    void * context;
+    bool   redecoded = false;
+};
+
+transcribe_status decode_rnnt_fed(const HostDecoderWeights &,
+                                  const GigaamHParams &,
+                                  const float *,
+                                  int,
+                                  int,
+                                  std::vector<int> &,
+                                  std::vector<int> &,
+                                  RnntFrameFeed &);
 
 // CTC greedy decode. `encoded` matches the RNN-T layout
 // ([T_enc * d_model] T-major). The 1×1 Conv1d head reduces to a

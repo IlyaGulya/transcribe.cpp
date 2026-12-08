@@ -124,6 +124,11 @@ transcribe_apply_warnings(transcribe_backend_classification_unit)
 add_test(NAME transcribe_backend_classification_unit
     COMMAND transcribe_backend_classification_unit)
 
+add_executable(transcribe_prepared_workspace_unit prepared_workspace_unit.cpp)
+target_link_libraries(transcribe_prepared_workspace_unit PRIVATE ggml)
+transcribe_apply_warnings(transcribe_prepared_workspace_unit)
+add_test(NAME transcribe_prepared_workspace_unit COMMAND transcribe_prepared_workspace_unit)
+
 # -----------------------------------------------------------------------------
 # Backend GPU probe order unit test
 # -----------------------------------------------------------------------------
@@ -541,6 +546,14 @@ transcribe_apply_warnings(transcribe_backend_metal_simdgroup_gate_unit)
 
 add_test(NAME transcribe_backend_metal_simdgroup_gate_unit
     COMMAND transcribe_backend_metal_simdgroup_gate_unit)
+
+if(TARGET ggml-metal)
+    add_executable(transcribe_metal_flash_tail_unit metal_flash_tail_unit.cpp)
+    target_link_libraries(transcribe_metal_flash_tail_unit PRIVATE ggml ggml-metal)
+    transcribe_apply_warnings(transcribe_metal_flash_tail_unit)
+    add_test(NAME transcribe_metal_flash_tail_unit COMMAND transcribe_metal_flash_tail_unit)
+    set_tests_properties(transcribe_metal_flash_tail_unit PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # -----------------------------------------------------------------------------
 # No-throw teardown wrappers (safe_backend_free & co.)
@@ -1757,6 +1770,14 @@ target_include_directories(transcribe_mel_unit PRIVATE
 transcribe_apply_warnings(transcribe_mel_unit)
 
 add_test(NAME transcribe_mel_unit COMMAND transcribe_mel_unit)
+
+if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    add_executable(transcribe_gigaam_four_frame_fft_unit gigaam_four_frame_fft_unit.cpp)
+    target_link_libraries(transcribe_gigaam_four_frame_fft_unit PRIVATE transcribe ggml)
+    target_include_directories(transcribe_gigaam_four_frame_fft_unit PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    transcribe_apply_warnings(transcribe_gigaam_four_frame_fft_unit)
+    add_test(NAME transcribe_gigaam_four_frame_fft_unit COMMAND transcribe_gigaam_four_frame_fft_unit)
+endif()
 
 # -----------------------------------------------------------------------------
 # Tokenizer decode-only mode unit test

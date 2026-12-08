@@ -1,6 +1,7 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-common.h"
 
+#include "ggml-metal-ops.h"
 #include "ggml-metal-impl.h"
 #include "ggml-metal-tuning.h"
 
@@ -965,7 +966,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op, bool bias_silu) {
     char base[256];
     char name[256];
 
@@ -999,7 +1000,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const bool use_tensor = has_tensor && !prec_f32;
 
-    const char * infix = use_tensor ? "_tensor" : "";
+    const char * infix = use_tensor ? "_tensor" : (bias_silu ? "_bias_silu" : "");
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
     snprintf(base, 256, "kernel_mul_mm%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
@@ -1839,10 +1840,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_p
             has_mask,
             ncpsg);
 
+    const bool compact_pad = ggml_metal_op_flash_attn_ext_compact_pad(op);
+    if (compact_pad) {
+        strncat(name, "_compact", sizeof(name) - strlen(name) - 1);
+    }
+
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
+        ggml_metal_cv_set_bool(cv, compact_pad, FC_FLASH_ATTN_EXT_PAD + 4);
         ggml_metal_cv_set_bool(cv, has_mask,  FC_FLASH_ATTN_EXT_PAD + 0);
         //ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT_PAD + 1);
         //ggml_metal_cv_set_bool(cv, has_bias,  FC_FLASH_ATTN_EXT_PAD + 2);
@@ -2003,10 +2010,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
             ns20,
             nsg);
 
+    const bool compact_pad = ggml_metal_op_flash_attn_ext_compact_pad(op);
+    if (compact_pad) {
+        strncat(name, "_compact", sizeof(name) - strlen(name) - 1);
+    }
+
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
+        ggml_metal_cv_set_bool(cv, compact_pad, FC_FLASH_ATTN_EXT + 5);
         ggml_metal_cv_set_bool(cv, has_mask,  FC_FLASH_ATTN_EXT + 0);
         ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT + 1);
         ggml_metal_cv_set_bool(cv, has_bias,  FC_FLASH_ATTN_EXT + 2);

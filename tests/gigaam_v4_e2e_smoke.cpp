@@ -12,9 +12,9 @@
 //     model.cpp does. Starting on 391 instead changes "future you" to
 //     "future. You". Checked exactly for F32, F16 and Q8_0 (the K-quants drop
 //     a comma there) and skipped for other quants;
-// then runs the clips as one transcribe_run_batch call (the per-utterance
-// Zapformer batch path) and checks that each batch result matches its single
-// run. All of it runs on CPU and, when a GPU backend is available, again on
+// then compares matched-length slices (packed on Metal) and the original
+// unequal lengths (per-utterance fallback) against single runs. All of it
+// runs on CPU and, when a GPU backend is available, again on
 // it (Zapformer attention takes the flash-attention path there).
 
 #include "gguf.h"
@@ -30,6 +30,7 @@
 #include <cstring>
 #include <iterator>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #ifndef TRANSCRIBE_TEST_SAMPLES_DIR
@@ -185,6 +186,46 @@ bool run_suite(const char * model_path, transcribe_backend_request backend, cons
     }
 
     if (pcms.size() == std::size(kCases)) {
+        // Distinct RU/EN inputs with identical mel lengths. Exercise both an
+        // odd (113) and even (112) encoder length and compare emission times.
+        using Token = std::tuple<int, int64_t, int64_t>;
+        for (const int length : { 72000, 71680 }) {
+            std::vector<const float *>      inputs;
+            std::vector<int>                lengths;
+            std::vector<std::vector<Token>> expected;
+            std::vector<std::string>        texts;
+            for (const auto & p : pcms) {
+                if (p.size() < static_cast<size_t>(length)) {
+                    continue;
+                }
+                inputs.push_back(p.data());
+                lengths.push_back(length);
+                CHECK(transcribe_run(session, p.data(), length, &run_params) == TRANSCRIBE_OK);
+                texts.emplace_back(transcribe_full_text(session));
+                auto & tokens = expected.emplace_back();
+                for (int j = 0; j < transcribe_n_tokens(session); ++j) {
+                    transcribe_token tok;
+                    transcribe_token_init(&tok);
+                    CHECK(transcribe_get_token(session, j, &tok) == TRANSCRIBE_OK);
+                    tokens.emplace_back(tok.id, tok.t0_ms, tok.t1_ms);
+                }
+            }
+            CHECK(transcribe_run_batch(session, inputs.data(), lengths.data(), (int) inputs.size(), &run_params) ==
+                  TRANSCRIBE_OK);
+            for (int b = 0; b < (int) inputs.size(); ++b) {
+                CHECK(transcribe_batch_status(session, b) == TRANSCRIBE_OK);
+                const char * actual = transcribe_batch_full_text(session, b);
+                CHECK(actual && texts[b] == actual);
+                std::vector<Token> got;
+                for (int j = 0; j < transcribe_batch_n_tokens(session, b); ++j) {
+                    transcribe_token tok;
+                    transcribe_token_init(&tok);
+                    CHECK(transcribe_batch_get_token(session, b, j, &tok) == TRANSCRIBE_OK);
+                    got.emplace_back(tok.id, tok.t0_ms, tok.t1_ms);
+                }
+                CHECK(got == expected[b]);
+            }
+        }
         std::vector<const float *> ptrs;
         std::vector<int>           lens;
         for (const auto & p : pcms) {

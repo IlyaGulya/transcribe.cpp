@@ -385,6 +385,12 @@ extern "C" {
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
+    // Allocate the last split graph on a single-copy scheduler. Optionally take
+    // the workspace of a synchronized scheduler with identical backend/buffer
+    // types. Its outputs must already be consumed: they become invalid. With
+    // a donor, the destination must not already own a workspace.
+    GGML_API bool                 ggml_backend_sched_alloc_prepared_graph(ggml_backend_sched_t sched, ggml_backend_sched_t donor);
+
     // Allocate and compute graph on the backend scheduler
     GGML_API bool                 ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph); // returns success
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph);

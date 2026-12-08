@@ -305,7 +305,7 @@ zap_conv_2d(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x, int s0, int s1
     return conf::conv_2d_f32(ctx, w, x, s0, s1, p0, p1, 1, 1);
 }
 
-// ZapformerFrontend: mel_in [T_mel, F=64, 1] -> [d_model, T_enc, 1].
+// ZapformerFrontend: mel_in [T_mel, F=64, B] -> [d_model, T_enc, B].
 ggml_tensor * build_zapformer_frontend(ggml_context *                   ctx,
                                        const ZapformerFrontendWeights & fe,
                                        ggml_tensor *                    mel_in,
@@ -395,13 +395,12 @@ ggml_tensor * build_zapformer_attn(ggml_context *                ctx,
     // precision keeps backends that stage mul_mat operands in half (Metal)
     // from rounding q and k. ggml_rope_ext computes F32 tables, which moved
     // enc.out by ~6e-4.
-    GGML_ASSERT(B == 1);
-    ggml_tensor * qk_rot = ggml_mul_mat(ctx, rope, ggml_reshape_3d(ctx, qk, qdim, 2 * H, T_s));
+    ggml_tensor * qk_rot = ggml_mul_mat(ctx, rope, ggml_reshape_4d(ctx, qk, qdim, 2 * H, T_s, B));
     ggml_prec_set_src(qk_rot, GGML_PREC_F32, 1);
 
-    // q and k are strided [qdim, H, T_s, 1] views into the rotated qk.
-    ggml_tensor * q = ggml_view_4d(ctx, qk_rot, qdim, H, T_s, 1, qk_rot->nb[1], qk_rot->nb[2], qk_rot->nb[2] * T_s, 0);
-    ggml_tensor * k = ggml_view_4d(ctx, qk_rot, qdim, H, T_s, 1, qk_rot->nb[1], qk_rot->nb[2], qk_rot->nb[2] * T_s,
+    // q and k are strided [qdim, H, T_s, B] views into the rotated qk.
+    ggml_tensor * q = ggml_view_4d(ctx, qk_rot, qdim, H, T_s, B, qk_rot->nb[1], qk_rot->nb[2], qk_rot->nb[3], 0);
+    ggml_tensor * k = ggml_view_4d(ctx, qk_rot, qdim, H, T_s, B, qk_rot->nb[1], qk_rot->nb[2], qk_rot->nb[3],
                                    static_cast<size_t>(dq) * ggml_element_size(qk_rot));
 
     // v, gate_in and gate_out are row-strided views into vg; the gating ops
@@ -525,9 +524,10 @@ EncoderBuild build_zapformer_encoder_graph(ggml_context *        ctx,
                                            const GigaamWeights & w,
                                            const GigaamHParams & hp,
                                            int                   n_mel_frames,
-                                           const char *          backend_name) {
+                                           const char *          backend_name,
+                                           int                   B) {
     EncoderBuild eb{};
-    eb.mel_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_mel_frames, hp.fe_num_mels, 1);
+    eb.mel_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_mel_frames, hp.fe_num_mels, B);
     if (eb.mel_in == nullptr) {
         return eb;
     }
@@ -549,7 +549,7 @@ EncoderBuild build_zapformer_encoder_graph(ggml_context *        ctx,
     const int64_t T_pad  = T_orig + pad_t;
 
     if (pad_t > 0) {
-        ggml_tensor * pad = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_model, pad_t, 1), 0.0f);
+        ggml_tensor * pad = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_model, pad_t, B), 0.0f);
         x                 = ggml_concat(ctx, x, pad, /*dim=*/1);
 
         eb.zap_valid_mask_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, T_pad, 1);
@@ -587,7 +587,7 @@ EncoderBuild build_zapformer_encoder_graph(ggml_context *        ctx,
             x = ggml_mul(ctx, x, eb.zap_valid_mask_in);
         }
         if (ds > 1) {
-            x = ggml_reshape_3d(ctx, x, d_model * ds, T_s, 1);
+            x = ggml_reshape_3d(ctx, x, d_model * ds, T_s, B);
         }
 
         ggml_tensor * rope_s      = ggml_view_3d(ctx, eb.zap_rope_in, rope_qdim, rope_qdim, T_s, eb.zap_rope_in->nb[1],
@@ -617,12 +617,12 @@ EncoderBuild build_zapformer_encoder_graph(ggml_context *        ctx,
             transcribe::debug::mark_tensor_for_dump(x);
         }
         if (ds > 1) {
-            x = ggml_reshape_3d(ctx, x, d_model, T_pad, 1);
+            x = ggml_reshape_3d(ctx, x, d_model, T_pad, B);
         }
     }
 
     if (pad_t > 0) {
-        x = ggml_cont(ctx, ggml_view_3d(ctx, x, d_model, T_orig, 1, x->nb[1], x->nb[2], 0));
+        x = ggml_cont(ctx, ggml_view_3d(ctx, x, d_model, T_orig, B, x->nb[1], x->nb[2], 0));
     }
 
     // Final RmsNorm: x * (scale / sqrt(mean(x^2) + eps^2)).
@@ -672,14 +672,13 @@ EncoderBuild build_encoder_graph(ggml_context *        ctx,
         return eb;
     }
     if (hp.encoder_kind == EncoderKind::Zapformer) {
-        if (n_batch > 1) {
+        if (batch_var_len) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
-                    "gigaam encoder: the Zapformer graph encodes one utterance (n_batch=%d); "
-                    "batches go through run_batch_per_utterance",
+                    "gigaam encoder: variable-length Zapformer batch requires the per-utterance path (n_batch=%d)",
                     n_batch);
             return eb;
         }
-        return build_zapformer_encoder_graph(ctx, w, hp, n_mel_frames, backend_name);
+        return build_zapformer_encoder_graph(ctx, w, hp, n_mel_frames, backend_name, n_batch);
     }
 
     if (n_batch < 1) {
